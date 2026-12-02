@@ -9,7 +9,7 @@
 // File: Systems/FuneralDirectorSystem.cs
 // Purpose: Applies Funeral Director multipliers to deathcare prefabs.
 // Runs once after loading or settings changes, then disables itself.
-// Reads vanilla baselines from PrefabBase authoring components, not PrefabRef.
+// Reads authoring baselines and active game-mode modifiers, not PrefabRef.
 // Worker control also refreshes placed WorkProvider caches once.
 
 namespace MagicHearse
@@ -18,6 +18,7 @@ namespace MagicHearse
     using CS2Shared.RiverMochi;           // LogUtils
     using Game;                           // GameSystemBase, GameMode
     using Game.Prefabs;                   // PrefabSystem, PrefabBase
+    using Game.Prefabs.Modes;             // GameModeSystem, deathcare and workplace modes
     using Unity.Entities;                 // Entity, EntityCommandBuffer, SystemAPI
     using Unity.Mathematics;              // math.*
 
@@ -25,6 +26,7 @@ namespace MagicHearse
     {
         private bool m_Dirty;
         private PrefabSystem m_PrefabSystem = null!;
+        private GameModeSystem m_GameModeSystem = null!;
 
         private EntityQuery m_PlacedDeathcareQuery;
         private EntityQuery m_PlacedDeathcareMarkedQuery;
@@ -36,6 +38,7 @@ namespace MagicHearse
             Enabled = false;
 
             m_PrefabSystem = World.GetOrCreateSystemManaged<PrefabSystem>();
+            m_GameModeSystem = World.GetOrCreateSystemManaged<GameModeSystem>();
 
             // Built-once and reused by Workers partial for one-shot instance cache refresh/restore.
             m_PlacedDeathcareQuery = SystemAPI.QueryBuilder()
@@ -141,7 +144,8 @@ namespace MagicHearse
                          .WithAll<Game.Prefabs.PrefabData>()
                          .WithEntityAccess())
             {
-                if (!TryGetDeathcareBase(entity, out Game.Prefabs.DeathcareFacility authoring))
+                if (!TryGetDeathcareBase(entity, out Game.Prefabs.DeathcareFacility authoring,
+                        out PrefabBase prefabBase))
                 {
                     continue;
                 }
@@ -150,6 +154,7 @@ namespace MagicHearse
                 int baseHearses = authoring.m_HearseCapacity;
                 int baseStorage = authoring.m_StorageCapacity;
                 bool baseLongTerm = authoring.m_LongTermStorage;
+                ApplyGameModeDeathcareBaseline(prefabBase, ref baseRate, ref baseStorage);
 
                 DeathcareFacilityData newData = new()
                 {
@@ -211,7 +216,7 @@ namespace MagicHearse
                         continue;
                     }
 
-                    int baseMax = workplace.m_Workplaces;
+                    int baseMax = GetGameModeWorkplaceMax(entity, workplace.m_Workplaces);
                     int baseMin = workplace.m_MinimumWorkersLimit;
 
                     Game.Prefabs.WorkplaceData newWp = wp.ValueRO;
@@ -276,7 +281,7 @@ namespace MagicHearse
 
                     if (stillMatches && TryGetWorkplaceBase(entity, out Game.Prefabs.Workplace workplace))
                     {
-                        current.m_MaxWorkers = workplace.m_Workplaces;
+                        current.m_MaxWorkers = GetGameModeWorkplaceMax(entity, workplace.m_Workplaces);
                         current.m_MinimumWorkersLimit = workplace.m_MinimumWorkersLimit;
                         wp.ValueRW = current;
                     }
@@ -299,17 +304,22 @@ namespace MagicHearse
                          .WithAll<Game.Prefabs.PrefabData>()
                          .WithEntityAccess())
             {
-                if (!TryGetDeathcareBase(entity, out Game.Prefabs.DeathcareFacility authoring))
+                if (!TryGetDeathcareBase(entity, out Game.Prefabs.DeathcareFacility authoring,
+                        out PrefabBase prefabBase))
                 {
                     continue;
                 }
 
+                float baseRate = authoring.m_ProcessingRate;
+                int baseStorage = authoring.m_StorageCapacity;
+                ApplyGameModeDeathcareBaseline(prefabBase, ref baseRate, ref baseStorage);
+
                 dc.ValueRW = new Game.Prefabs.DeathcareFacilityData
                 {
                     m_HearseCapacity = authoring.m_HearseCapacity,
-                    m_StorageCapacity = authoring.m_StorageCapacity,
+                    m_StorageCapacity = baseStorage,
                     m_LongTermStorage = authoring.m_LongTermStorage,
-                    m_ProcessingRate = authoring.m_ProcessingRate,
+                    m_ProcessingRate = baseRate,
                 };
             }
 
@@ -330,7 +340,7 @@ namespace MagicHearse
 
                 if (stillMatches && TryGetWorkplaceBase(entity, out Game.Prefabs.Workplace workplace))
                 {
-                    current.m_MaxWorkers = workplace.m_Workplaces;
+                    current.m_MaxWorkers = GetGameModeWorkplaceMax(entity, workplace.m_Workplaces);
                     current.m_MinimumWorkersLimit = workplace.m_MinimumWorkersLimit;
                     wp.ValueRW = current;
                 }
@@ -344,16 +354,72 @@ namespace MagicHearse
             ecb.Dispose();
         }
 
-        private bool TryGetDeathcareBase(Entity prefabEntity, out Game.Prefabs.DeathcareFacility authoring)
+        private bool TryGetDeathcareBase(Entity prefabEntity,
+            out Game.Prefabs.DeathcareFacility authoring, out PrefabBase prefabBase)
         {
             authoring = default!;
 
-            if (!m_PrefabSystem.TryGetPrefab(prefabEntity, out Game.Prefabs.PrefabBase prefabBase))
+            if (!m_PrefabSystem.TryGetPrefab(prefabEntity, out prefabBase))
             {
                 return false;
             }
 
             return prefabBase.TryGet(out authoring);
+        }
+
+        private void ApplyGameModeDeathcareBaseline(PrefabBase prefabBase,
+            ref float processingRate, ref int storageCapacity)
+        {
+            ModeSetting? mode = m_GameModeSystem.modeSetting;
+            if (mode?.m_ModePrefabs == null)
+            {
+                return;
+            }
+
+            // Apply the same mode modifiers the game writes onto prefab data.
+            // Start from authoring values on every pass so sliders never compound.
+            foreach (ModePrefab modePrefab in mode.m_ModePrefabs)
+            {
+                if (modePrefab is not DeathcareFacilityMode deathcareMode ||
+                    deathcareMode.m_ModeDatas == null)
+                {
+                    continue;
+                }
+
+                foreach (DeathcareFacilityMode.ModeData modeData in deathcareMode.m_ModeDatas)
+                {
+                    if (modeData?.m_Prefab == null ||
+                        !modeData.m_Prefab.TryGet(out DeathcareFacility target) ||
+                        target.prefab != prefabBase)
+                    {
+                        continue;
+                    }
+
+                    storageCapacity = (int)(storageCapacity * modeData.m_StorageCapacityMultifier);
+                    processingRate *= modeData.m_ProcessingRateMultifier;
+                }
+            }
+        }
+
+        private int GetGameModeWorkplaceMax(Entity prefabEntity, int maxWorkers)
+        {
+            ModeSetting? mode = m_GameModeSystem.modeSetting;
+            if (mode?.m_ModePrefabs == null ||
+                !EntityManager.HasComponent<BuildingData>(prefabEntity))
+            {
+                return maxWorkers;
+            }
+
+            // WorkPlaceGlobalMode changes only m_MaxWorkers on building prefabs.
+            foreach (ModePrefab modePrefab in mode.m_ModePrefabs)
+            {
+                if (modePrefab is WorkPlaceGlobalMode workplaceMode)
+                {
+                    maxWorkers = (int)(maxWorkers * workplaceMode.m_WorkplacesMultiplier);
+                }
+            }
+
+            return maxWorkers;
         }
 
         private bool TryGetWorkplaceBase(Entity prefabEntity, out Workplace workplace)
