@@ -12,6 +12,7 @@
 namespace MagicHearse
 {
     using Game.Prefabs;         // CarPrefab, HearseData
+    using Game.Prefabs.Modes;   // Not used here; prevents vs 2026 Intellisense showing a gs error. 
     using Unity.Entities;       // Entity, RefRW, SystemAPI
     using Unity.Mathematics;    // math.*
 
