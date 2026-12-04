@@ -98,6 +98,7 @@ English, Français, Deutsch, Español, Italiano, Polski, Português (Brasil), Po
 <!--Change log for new version. Single line or multi line. Supports minimal markdown subset-->
 <ChangeLog>
 - Updated and tested for 1.7.0 game patch.
+- Minor internal compatibility improvements.
 </ChangeLog>
 <!--External link. supported types are discord, github, youtube, twitch, x, paypal, patreon-->
 <ExternalLink Type="github" Url="https://github.com/River-Mochi/MagicHearse" />
